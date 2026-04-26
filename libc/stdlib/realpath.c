@@ -64,6 +64,11 @@ char *realpath(const char *path, char got_path[])
 	strcpy(copy_path + (PATH_MAX-1) - path_len, path);
 	path = copy_path + (PATH_MAX-1) - path_len;
 	allocated_path = got_path ? NULL : (got_path = malloc(PATH_MAX));
+	/* KLEE-uClibc 955d502cc: check malloc failure to avoid null dereference. */
+	if (!got_path) {
+		__set_errno(ENOMEM);
+		return NULL;
+	}
 	max_path = got_path + PATH_MAX - 2; /* points to last non-NUL char */
 	new_path = got_path;
 	if (*path != '/') {

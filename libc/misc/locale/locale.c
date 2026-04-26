@@ -96,8 +96,9 @@
 #define MAX_LOCALE_CATEGORY_STR	32 /* TODO: Only sufficient for current case. */
 /* Note: Best if MAX_LOCALE_CATEGORY_STR is a power of 2. */
 
-extern int _locale_set_l(const unsigned char *p, __locale_t base) attribute_hidden;
-extern void _locale_init_l(__locale_t base) attribute_hidden;
+/* KLEE-uClibc 7217b2a28: hidden aliases are disabled, so keep these visible. */
+extern int _locale_set_l(const unsigned char *p, __locale_t base);
+extern void _locale_init_l(__locale_t base);
 
 #endif /* __LOCALE_C_ONLY */
 

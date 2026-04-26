@@ -32,17 +32,13 @@
 
 #include <string.h>
 
-#undef strlen
+/* KLEE-port: no exact old KLEE-uClibc commit; same no-asm rationale as
+   KLEE-uClibc 3caad0554 (machine-independent byteswap macros).
+   LLVM bitcode cannot interpret inline assembly. */
 size_t strlen(const char *s)
 {
-	int eax, ecx, edi;
-	__asm__ __volatile__(
-		"	repne; scasb\n"
-		"	notl	%%ecx\n"
-		"	leal	-1(%%ecx), %%eax\n"
-		: "=&c" (ecx), "=&D" (edi), "=&a" (eax)
-		: "0" (0xffffffff), "1" (s), "2" (0)
-	);
-	return eax;
+	const char *p = s;
+	while (*p) p++;
+	return p - s;
 }
 libc_hidden_def(strlen)

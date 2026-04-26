@@ -498,7 +498,11 @@ FIXME! - ?
 #undef hidden_data_ver
 #define hidden_data_ver(local, name) /* strong_alias(local,__GI_##name) */
 
+/* KLEE-uClibc 7217b2a28: disable libc_hidden_* to prevent __GI_* alias mangling.
+   KLEE links against this bitcode and intercepts calls by standard
+   symbol names, so hidden aliases interfere with its external function model. */
 #if !defined NOT_IN_libc
+/* disabled:
 # define libc_hidden_proto(name, attrs...) hidden_proto (name, ##attrs)
 # define libc_hidden_def(name) hidden_def (name)
 # define libc_hidden_weak(name) hidden_weak (name)
@@ -506,6 +510,14 @@ FIXME! - ?
 # define libc_hidden_data_def(name) hidden_data_def (name)
 # define libc_hidden_data_weak(name) hidden_data_weak (name)
 # define libc_hidden_data_ver(local, name) hidden_data_ver (local, name)
+*/
+# define libc_hidden_proto(name, attrs...)
+# define libc_hidden_def(name)
+# define libc_hidden_weak(name)
+# define libc_hidden_ver(local, name)
+# define libc_hidden_data_def(name)
+# define libc_hidden_data_weak(name)
+# define libc_hidden_data_ver(local, name)
 #else
 # define libc_hidden_proto(name, attrs...)
 # define libc_hidden_def(name)
@@ -534,7 +546,9 @@ FIXME! - ?
 # define rtld_hidden_data_ver(local, name)
 #endif
 
+/* KLEE-uClibc c8efc9c36: disable libm_hidden_* for the same reason. */
 #if defined NOT_IN_libc && defined IS_IN_libm
+/* disabled:
 # define libm_hidden_proto(name, attrs...) hidden_proto (name, ##attrs)
 # define libm_hidden_def(name) hidden_def (name)
 # define libm_hidden_weak(name) hidden_weak (name)
@@ -542,6 +556,14 @@ FIXME! - ?
 # define libm_hidden_data_def(name) hidden_data_def (name)
 # define libm_hidden_data_weak(name) hidden_data_weak (name)
 # define libm_hidden_data_ver(local, name) hidden_data_ver (local, name)
+*/
+# define libm_hidden_proto(name, attrs...)
+# define libm_hidden_def(name)
+# define libm_hidden_weak(name)
+# define libm_hidden_ver(local, name)
+# define libm_hidden_data_def(name)
+# define libm_hidden_data_weak(name)
+# define libm_hidden_data_ver(local, name)
 #else
 # define libm_hidden_proto(name, attrs...)
 # define libm_hidden_def(name)

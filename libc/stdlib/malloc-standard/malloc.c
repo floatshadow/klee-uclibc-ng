@@ -762,8 +762,11 @@ static int __malloc_largebin_index(unsigned long sz)
 
     if (x >= 0x10000) return NBINS-1;
 
-    /* On intel, use BSRL instruction to find highest bit */
-#if defined(__GNUC__) && defined(i386)
+    /* KLEE-port: no exact old KLEE-uClibc commit; same no-asm rationale as
+       KLEE-uClibc 3caad0554 (machine-independent byteswap macros).
+       Use the portable C branch-free nlz algorithm.
+       LLVM bitcode cannot interpret inline assembly. */
+#if 0 /* defined(__GNUC__) && defined(i386) */
 
     __asm__("bsrl %1,%0\n\t"
 	    : "=r" (m)

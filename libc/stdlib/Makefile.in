@@ -7,9 +7,11 @@
 
 subdirs += libc/stdlib
 
-include $(top_srcdir)libc/stdlib/malloc/Makefile.in
-include $(top_srcdir)libc/stdlib/malloc-simple/Makefile.in
-include $(top_srcdir)libc/stdlib/malloc-standard/Makefile.in
+# KLEE-uClibc fdaaac68d: KLEE provides its own malloc/calloc/realloc/free.
+# Disable all uClibc malloc variants to avoid symbol conflicts.
+# include $(top_srcdir)libc/stdlib/malloc/Makefile.in
+# include $(top_srcdir)libc/stdlib/malloc-simple/Makefile.in
+# include $(top_srcdir)libc/stdlib/malloc-standard/Makefile.in
 
 CSRC-y := \
 	abort.c getenv.c mkdtemp.c realpath.c canonicalize.c mkstemp.c mkostemp.c \

@@ -18,10 +18,12 @@ int rename(const char *oldpath, const char *newpath)
 }
 #elif defined __NR_renameat2
 # include <fcntl.h>
+/* KLEE-port: related to KLEE-uClibc 96d62b24d (clang syscall generation);
+   keep the syscall wrapper visible to clang. */
+static __always_inline _syscall5(int, renameat2, int, olddfd, const char *, oldpath,
+		  int, newdfd, const char *, newpath, int, flags)
 int rename(const char *oldpath, const char *newpath)
 {
-	_syscall5(int, renameat2, int, olddfd, const char *, oldpath,
-		  int, newdfd, const char *, newpath, int, flags)
 	return renameat2(AT_FDCWD, oldpath, AT_FDCWD, newpath, 0);
 }
 #else

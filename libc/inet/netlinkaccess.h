@@ -22,7 +22,8 @@
 #include <stdint.h>
 #include <unistd.h>
 #if defined __ASSUME_NETLINK_SUPPORT || defined __UCLIBC_USE_NETLINK__
-#include <asm/types.h>
+/* KLEE-uClibc 365aab7df: use linux/types.h instead of asm/types.h. */
+#include <linux/types.h>
 #include <linux/rtnetlink.h>
 #include <linux/netlink.h>
 

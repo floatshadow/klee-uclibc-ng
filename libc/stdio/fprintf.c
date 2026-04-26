@@ -8,14 +8,30 @@
 #include "_stdio.h"
 #include <stdarg.h>
 
+libc_hidden_proto(memcpy)
+libc_hidden_proto(isatty)
 
+libc_hidden_proto(fprintf)
 int fprintf(FILE * __restrict stream, const char * __restrict format, ...)
 {
 	va_list arg;
 	int rv;
 
 	va_start(arg, format);
-	rv = vfprintf(stream, format, arg);
+
+	/* KLEE-uClibc 4144c28f1: symbolic printf switch.
+	   When KLEE_SYM_PRINTF is defined, always call vfprintf (instrumented).
+	   Otherwise, for stdout/stderr, route through vprintf to escape to native
+       printing for speed. */
+#ifdef KLEE_SYM_PRINTF
+	if (0) {
+#else
+	if (stream==stdout || stream==stderr) {
+#endif
+	  rv = vprintf(format, arg);
+	} else {
+	  rv = vfprintf(stream, format, arg);
+	}
 	va_end(arg);
 
 	return rv;

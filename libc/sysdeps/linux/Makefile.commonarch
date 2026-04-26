@@ -10,6 +10,10 @@ ARCH_OUT  := $(top_builddir)libc/sysdeps/linux/$(TARGET_ARCH)
 
 ARCH_CSRC := $(addprefix $(ARCH_DIR)/,$(CSRC-y))
 ARCH_COBJ := $(addprefix $(ARCH_OUT)/,$(CSRC-y:.c=.o))
+ifeq ($(KLEE_PORT),y)
+# KLEE-uClibc e7b3e0f0e: do not build target assembly into KLEE bitcode.
+SSRC-y :=
+endif
 ARCH_SSRC = $(addprefix $(ARCH_DIR)/,$(SSRC-y))
 ARCH_SOBJ = $(patsubst %.s,%.o,$(patsubst %.S,%.o,$(addprefix $(ARCH_OUT)/,$(SSRC-y))))
 

@@ -212,7 +212,10 @@ int vsscanf(const char *sp, const char *fmt, va_list ap)
 	f.__user_locking = 1;		/* Set user locking. */
 	STDIO_INIT_MUTEX(f.__lock);
 #endif
+#ifdef __STDIO_HAS_OPENLIST
+	/* KLEE-uClibc ca1d5d7b1: only initialize __nextopen when the field exists. */
 	f.__nextopen = NULL;
+#endif
 
 	/* Set these last since __bufgetc initialization depends on
 	 * __user_locking and only gets set if user locking is on. */
@@ -251,7 +254,10 @@ int vsscanf(const char *sp, const char *fmt, va_list ap)
 	f.f.__user_locking = 1;		/* Set user locking. */
 	STDIO_INIT_MUTEX(f.f.__lock);
 #endif
+#ifdef __STDIO_HAS_OPENLIST
+	/* KLEE-uClibc ca1d5d7b1: only initialize __nextopen when the field exists. */
 	f.f.__nextopen = NULL;
+#endif
 
 	return vfscanf(&f.f, fmt, ap);
 }
@@ -375,7 +381,10 @@ int vswscanf(const wchar_t * __restrict str, const wchar_t * __restrict format,
 	f.__user_locking = 1;		/* Set user locking. */
 	STDIO_INIT_MUTEX(f.__lock);
 #endif
+#ifdef __STDIO_HAS_OPENLIST
+	/* KLEE-uClibc ca1d5d7b1: only initialize __nextopen when the field exists. */
 	f.__nextopen = NULL;
+#endif
 
 	return vfwscanf(&f, format, arg);
 }
@@ -536,7 +545,9 @@ typedef unsigned char __uchar_t;
 #ifdef __UCLIBC_HAS_WCHAR__
 #define GETC(SC) (SC)->sc_getc((SC))
 #else  /* __UCLIBC_HAS_WCHAR__ */
-#define GETC(SC) getc_unlocked((SC)->fp)
+/* KLEE-uClibc 8c084ad8f: use __fgetc_unlocked instead of getc_unlocked to avoid hidden
+   visibility issues with the latter (it may resolve through __GI_ aliases). */
+#define GETC(SC) __fgetc_unlocked((SC)->fp)
 #endif /* __UCLIBC_HAS_WCHAR__ */
 #endif
 
@@ -895,7 +906,7 @@ int attribute_hidden __psfs_parse_spec(register psfs_t *psfs)
 #ifdef L_vfscanf
 static int sc_getc(register struct scan_cookie *sc)
 {
-	return (getc_unlocked)(sc->fp);	/* Disable the macro. */
+	return (__fgetc_unlocked)(sc->fp);	/* Disable the macro. */
 }
 
 static int scan_getwc(register struct scan_cookie *sc)

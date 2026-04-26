@@ -72,6 +72,9 @@ STRIP_FLAGS ?= -x -R .note -R .comment
 HOSTCC     = gcc
 BUILD_CFLAGS = -Os
 
+# KLEE-uClibc 7aeb0c213: configure generates Makefile.klee for KLEE build overrides.
+-include $(dir $(lastword $(MAKEFILE_LIST)))Makefile.klee
+
 #---------------------------------------------------------
 # Nothing beyond this point should ever be touched by mere
 # mortals.  Unless you hang out with the gods, you should

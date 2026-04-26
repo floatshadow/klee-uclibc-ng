@@ -1,0 +1,706 @@
+#!/usr/bin/env python3
+"""
+Configure the build of uClibc-ng for KLEE. It can be built
+as a native library or as an LLVM bitcode archive.
+
+Transferred KLEE-uClibc configure/build behavior:
+* 7aeb0c213 - Wrote configure script from compiling for KLEE
+* 9a5e93c37 - Search for Kernel headers
+* ed1bddd73 - configure: read kernel header location from environment variable
+* eebb930e3 - Check if pointer size reflects architecture
+* 7862d6f0d - configure: remove old code, make llvm-config lookup more flexible
+* 73e906ff2 - configure: remove deprecated llvm-gcc
+* 69292fc73 - fix Clang-15: make int-conversion a warning
+
+Information about configuration is written to console and
+more verbose information is written to a log file (usually
+config.log)
+
+You can use the CC environment variable (or flag --with-cc)
+to force a particular C compiler. e.g.
+
+$ CC=/usr/bin/clang ./configure
+
+If the forced compiler is a tool name (e.g. CC=clang) then
+the PATH is searched. Otherwise it is assumed to be a
+relative or absolute path.
+
+If building an LLVM bitcode archive and CC is not set
+then this script will try and find a LLVM bitcode compiler
+in your path in the following order
+
+1. clang built inside `llvm-config --bindir`
+2. clang in PATH
+
+"""
+
+import argparse
+import logging
+import os
+import pprint
+import re
+import shutil
+import subprocess
+import sys
+
+uclibcRoot = os.path.dirname(os.path.abspath(__file__))
+templateTarget = os.path.join(uclibcRoot, 'Makefile.klee')
+templateFile = os.path.join(uclibcRoot, 'Makefile.klee.in')
+configLogFile = os.path.join(uclibcRoot, 'config.log')
+
+
+def main(args):
+    logging.basicConfig(level=logging.DEBUG,
+                        format='%(levelname)s:: %(funcName)s() at line %(lineno)d ::%(message)s',
+                        filename=configLogFile,
+                        filemode='w')
+
+    logging.debug('Executing with command line:\n{} {}\n'.format(__file__, ' '.join(args)))
+
+    consoleHandler = logging.StreamHandler()
+    consoleHandler.setLevel(logging.INFO)
+    consoleFormatter = logging.Formatter('%(levelname)s:%(message)s')
+    consoleHandler.setFormatter(consoleFormatter)
+    logging.getLogger().addHandler(consoleHandler)
+
+    parser = argparse.ArgumentParser(description=__doc__)
+
+    meo = parser.add_mutually_exclusive_group(required=True)
+    meo.add_argument('-n', '--make-native', help='Produce native binary library.', action='store_true')
+    meo.add_argument('-l', '--make-llvm-lib', help='Produce library compiled as LLVM bitcode.', action='store_true')
+
+    parser.add_argument('--with-llvm-config', help='Path to llvm-config executable to use.', type=str)
+    parser.add_argument('--with-cc', help='Force C compiler to be used.', type=str)
+    parser.add_argument('--target', help='Target architecture (e.g. x86_64, aarch64, i386). Default: auto-detect.', type=str)
+    parser.add_argument('--sysroot', help='Path to sysroot for cross-compilation (e.g. /usr/aarch64-linux-gnu).', type=str)
+    parser.add_argument('--enable-assertions', default=False, action='store_true')
+    parser.add_argument('--enable-release', default=False, action='store_true')
+    parser.add_argument('--enable-sym-printf', default=False, action='store_true',
+                        help='Define KLEE_SYM_PRINTF for symbolic printf support.')
+    parser.add_argument('--disable-prebuilt-config', default=False, action='store_true',
+                        help='Do not generate a .config. You should run make menuconfig yourself.')
+    parser.add_argument('--log-level', type=str, default='info',
+                        choices=['debug', 'info', 'warning', 'error', 'critical'])
+
+    pargs = parser.parse_args(args)
+    consoleHandler.setLevel(level=getattr(logging, pargs.log_level.upper(), None))
+
+    cc = pargs.with_cc
+    if not cc:
+        cc = os.getenv('CC')
+    if cc:
+        logging.info('Forcing C compiler to be...{}'.format(cc))
+        if os.sep in cc:
+            cc = os.path.abspath(cc)
+        else:
+            ccAbs = shutil.which(cc)
+            if ccAbs is None:
+                logging.error('"%0" is not in your path.', cc)
+                sys.exit(1)
+            else:
+                cc = ccAbs
+        if not os.path.exists(cc):
+            logging.error('"{}" does not exist.'.format(cc))
+            sys.exit(1)
+        logging.info('Absolute path to compiler...{}'.format(cc))
+
+    if pargs.make_native:
+        subs = handleNativeConfig(pargs, cc)
+    else:
+        subs = handleLLVMConfig(pargs, cc)
+
+    uclibcConfigFile = os.path.join(uclibcRoot, '.config')
+
+    if pargs.disable_prebuilt_config:
+        logging.info('Not generating .config. You should run `make menuconfig` or `make config`')
+        if os.path.exists(uclibcConfigFile):
+            logging.warning('A pre-existing .config file was detected. You should probably remove it.')
+        subs['KERNEL_INCLUDE'] = ''
+    else:
+        if os.path.exists(uclibcConfigFile):
+            logging.warning('Removing existing config file...{}'.format(uclibcConfigFile))
+            os.remove(uclibcConfigFile)
+        if os.path.exists(templateTarget):
+            logging.warning('Removing existing KLEE makefile before defconfig...{}'.format(templateTarget))
+            os.remove(templateTarget)
+        multiarchInclude = generateConfig(pargs)
+        if multiarchInclude:
+            subs['KERNEL_INCLUDE'] = '-isystem {}'.format(multiarchInclude)
+        else:
+            subs['KERNEL_INCLUDE'] = ''
+
+    # Write Makefile.klee AFTER config generation, so make defconfig
+    # doesn't pick up our bitcode compiler for host tools.
+    handleCrossFlags(pargs, subs)
+    doTemplate(subs, templateFile, templateTarget)
+
+
+def detectArch(cc):
+    """Detect target architecture by asking the compiler."""
+    logging.info('Detecting target architecture...')
+    retCode, output = runTool([cc, '-dumpmachine'])
+    if retCode != 0:
+        logging.error('Failed to detect target architecture:\n{}'.format(output))
+        sys.exit(1)
+
+    machine = output.strip()
+    logging.info('Compiler target triplet: {}'.format(machine))
+
+    # Map common triplet patterns to uClibc-ng ARCH names
+    if 'x86_64' in machine or 'amd64' in machine:
+        return 'x86_64'
+    elif 'aarch64' in machine:
+        return 'aarch64'
+    elif 'i686' in machine or 'i386' in machine or 'x86' in machine:
+        return 'i386'
+    elif 'arm' in machine:
+        return 'arm'
+    elif 'mips' in machine:
+        return 'mips'
+    elif 'powerpc' in machine or 'ppc' in machine:
+        return 'powerpc'
+    else:
+        logging.error('Unsupported target architecture: {}'.format(machine))
+        sys.exit(1)
+
+
+# Map uClibc-ng ARCH names to GCC/Clang target triples for cross-compilation
+ARCH_TO_TRIPLE = {
+    'x86_64': 'x86_64-linux-gnu',
+    'aarch64': 'aarch64-linux-gnu',
+    'i386': 'i386-linux-gnu',
+    'arm': 'arm-linux-gnueabihf',
+    'mips': 'mips-linux-gnu',
+    'powerpc': 'powerpc-linux-gnu',
+}
+
+
+def normalizeTargetArch(target):
+    """Accept either a uClibc-ng ARCH name or a clang target triple."""
+    if not target:
+        return None
+    if target in ARCH_TO_TRIPLE:
+        return target
+    for arch, triple in ARCH_TO_TRIPLE.items():
+        if target == triple or target.startswith(arch + '-'):
+            return arch
+    return target
+
+
+def targetTriple(target):
+    if not target:
+        return None
+    if target in ARCH_TO_TRIPLE:
+        return ARCH_TO_TRIPLE[target]
+    if '-' in target:
+        return target
+    return None
+
+
+def handleCrossFlags(pargs, subs):
+    """Populate TARGET_FLAGS and SYSROOT_FLAGS for cross-compilation."""
+    target = pargs.target
+    sysroot = pargs.sysroot
+
+    if target:
+        triple = targetTriple(target)
+        if triple:
+            subs['TARGET_FLAGS'] = '--target={}'.format(triple)
+            logging.info('Cross-compilation target: {}'.format(triple))
+        else:
+            logging.warning('No known target triple for arch "{}", skipping --target flag.'.format(target))
+            subs['TARGET_FLAGS'] = ''
+    else:
+        subs['TARGET_FLAGS'] = ''
+
+    if not sysroot and target:
+        arch = normalizeTargetArch(target)
+        default_sysroot = '/usr/{}'.format(ARCH_TO_TRIPLE.get(arch, ''))
+        if default_sysroot != '/usr/' and os.path.isdir(default_sysroot):
+            sysroot = default_sysroot
+            logging.info('Using default sysroot for {}: {}'.format(arch, sysroot))
+
+    if sysroot:
+        sysroot_abs = os.path.abspath(sysroot)
+        if not os.path.isdir(sysroot_abs):
+            logging.error('Sysroot directory does not exist: {}'.format(sysroot_abs))
+            sys.exit(1)
+        subs['SYSROOT_FLAGS'] = '--sysroot={}'.format(sysroot_abs)
+        logging.info('Using sysroot: {}'.format(sysroot_abs))
+        subs['CROSS_CFLAGS'] = '-fno-integrated-as'
+        logging.info('Cross-compilation detected, using -fno-integrated-as')
+    else:
+        subs['SYSROOT_FLAGS'] = ''
+        subs['CROSS_CFLAGS'] = ''
+
+
+def generateConfig(pargs):
+    """Generate .config using defconfig + KLEE-specific patches."""
+    # Detect architecture
+    if pargs.target:
+        arch = normalizeTargetArch(pargs.target)
+        logging.info('Using user-specified target architecture: {}'.format(arch))
+    else:
+        # We need the compiler to detect arch; find it
+        cc = findCompilerForConfig(pargs)
+        arch = detectArch(cc)
+
+    # Map to uClibc-ng ARCH names and verify defconfig exists
+    defconfigDir = os.path.join(uclibcRoot, 'extra', 'Configs', 'defconfigs', arch)
+    if not os.path.exists(defconfigDir):
+        logging.error('No defconfig directory for architecture "{}": {}'.format(arch, defconfigDir))
+        sys.exit(1)
+
+    logging.info('Generating .config for {} using defconfig'.format(arch))
+
+    # Run 'make defconfig' to generate baseline .config
+    # First build the conf tool if needed
+    retCode, output = runTool(['make', '-C', uclibcRoot, 'ARCH={}'.format(arch), 'defconfig'])
+    if retCode != 0:
+        logging.error('Failed to generate defconfig:\n{}'.format(output))
+        sys.exit(1)
+
+    logging.info('Baseline defconfig generated successfully')
+
+    # Patch in KLEE-specific options
+    configPath = os.path.join(uclibcRoot, '.config')
+    kernelHeadersPath, multiarchInclude = findKernelIncludePath(arch)
+
+    patches = {
+        'KERNEL_HEADERS': '"{}"'.format(kernelHeadersPath),
+    }
+
+    # Build extra CFLAGS for optional features
+    extra_cflags = []
+    if pargs.enable_sym_printf:
+        extra_cflags.append('-DKLEE_SYM_PRINTF')
+    if extra_cflags:
+        patches['UCLIBC_EXTRA_CFLAGS'] = '"{}"'.format(' '.join(extra_cflags))
+
+    # Options to set
+    klee_set_options = [
+        'UCLIBC_HAS_PROGRAM_INVOCATION_NAME',
+        'DO_C99_MATH',
+        'DOPIC',
+    ]
+
+    # Options to unset
+    klee_unset_options = [
+        'HAVE_SHARED',
+    ]
+
+    with open(configPath, 'r') as f:
+        lines = f.readlines()
+
+    patched_lines = []
+    patched_keys = set()
+
+    for line in lines:
+        stripped = line.strip()
+
+        # Handle KLEE options to set
+        handled = False
+        for opt in klee_set_options:
+            if stripped.startswith(opt + '=') or stripped.startswith('# ' + opt + ' is not set'):
+                patched_lines.append('{}=y\n'.format(opt))
+                patched_keys.add(opt)
+                handled = True
+                break
+
+        if not handled:
+            for opt in klee_unset_options:
+                if stripped.startswith(opt + '='):
+                    patched_lines.append('# {} is not set\n'.format(opt))
+                    patched_keys.add(opt)
+                    handled = True
+                    break
+
+        if not handled:
+            # Handle patch keys (KERNEL_HEADERS, UCLIBC_EXTRA_CFLAGS)
+            for key, value in patches.items():
+                if stripped.startswith(key + '=') or stripped.startswith('# ' + key + ' is not set'):
+                    patched_lines.append('{}={}\n'.format(key, value))
+                    patched_keys.add(key)
+                    handled = True
+                    break
+
+        if not handled:
+            patched_lines.append(line)
+
+    # Append any options that weren't found in the config
+    for opt in klee_set_options:
+        if opt not in patched_keys:
+            patched_lines.append('{}=y\n'.format(opt))
+
+    for key, value in patches.items():
+        if key not in patched_keys:
+            patched_lines.append('{}={}\n'.format(key, value))
+
+    with open(configPath, 'w') as f:
+        f.writelines(patched_lines)
+
+    logging.info('KLEE-specific options patched into .config')
+
+    # Run 'make oldconfig' to resolve any dependency chains
+    logging.info('Running make oldconfig to resolve dependencies...')
+    retCode, output = runTool(['make', '-C', uclibcRoot, 'oldconfig'])
+    if retCode != 0:
+        logging.error('make oldconfig failed:\n{}'.format(output))
+        sys.exit(1)
+
+    logging.info('Configuration complete')
+
+    return multiarchInclude
+
+def findCompilerForConfig(pargs):
+    """Find a compiler suitable for arch detection (for config generation only)."""
+    cc = pargs.with_cc
+    if not cc:
+        cc = os.getenv('CC')
+
+    if cc:
+        if os.sep not in cc:
+            ccAbs = shutil.which(cc)
+            if ccAbs:
+                return ccAbs
+        elif os.path.exists(cc):
+            return cc
+
+    # Try clang, then cc
+    for name in ['clang', 'cc']:
+        found = shutil.which(name)
+        if found:
+            return found
+
+    logging.error('Could not find a C compiler for architecture detection')
+    sys.exit(1)
+
+
+def findKernelIncludePath(arch):
+    """Search for kernel header files needed to build uClibc-ng.
+
+    Returns (kernel_headers_path, multiarch_extra_include_or_None).
+    On Debian/Ubuntu multiarch systems, asm/ headers are in
+    /usr/include/<triplet>/ while linux/ headers are in /usr/include/.
+    We set KERNEL_HEADERS to the base and return the multiarch path
+    as an extra include.
+    """
+    std_include = os.environ.get("UCLIBC_KERNEL_HEADERS", "/usr/include")
+
+    multiarch_map = {
+        'x86_64': 'x86_64-linux-gnu',
+        'aarch64': 'aarch64-linux-gnu',
+        'i386': 'i386-linux-gnu',
+        'arm': 'arm-linux-gnueabihf',
+    }
+
+    # Check for multiarch layout: asm/ in triplet dir, linux/ in base
+    if arch in multiarch_map:
+        multiarch_dir = os.path.join(std_include, multiarch_map[arch])
+        asm_path = os.path.join(multiarch_dir, 'asm', 'unistd.h')
+        linux_path = os.path.join(std_include, 'linux', 'errno.h')
+        if os.path.exists(asm_path) and os.path.exists(linux_path):
+            return (std_include, multiarch_dir)
+
+    # Check for unified layout (asm/ and linux/ both in same dir)
+    if os.path.exists(os.path.join(std_include, 'asm', 'unistd.h')) and \
+       os.path.exists(os.path.join(std_include, 'linux', 'errno.h')):
+        return (std_include, None)
+
+    logging.error(
+        "Kernel header files not found. Need both 'asm/unistd.h' and "
+        "'linux/errno.h' under '%s'. Export UCLIBC_KERNEL_HEADERS.",
+        std_include)
+    sys.exit(1)
+
+
+def runTool(cmd):
+    retCode = 0
+    output = ""
+    try:
+        logging.debug('Executing {0}'.format(pprint.pformat(cmd)))
+        output = subprocess.check_output(cmd, stderr=subprocess.STDOUT)
+    except subprocess.CalledProcessError as e:
+        retCode = e.returncode
+        output = e.output
+
+    output = output.decode() if isinstance(output, bytes) else output
+    logging.debug('Execution completed with return code:{}'.format(retCode))
+    logging.debug('Execution completed with output:"{}"'.format(output))
+    return (retCode, output)
+
+
+def handleCommonOptions(pargs, subs):
+    if pargs.enable_assertions:
+        subs['ASSERTS'] = 'y'
+        logging.info('Enabling assertions')
+    else:
+        subs['ASSERTS'] = 'n'
+
+    if pargs.enable_release:
+        logging.info('Configuring for Release build')
+        subs['DEBUG'] = 'n'
+    else:
+        logging.info('Configuring for Debug build')
+        subs['DEBUG'] = 'y'
+
+    hostcc = shutil.which('gcc') or shutil.which('cc')
+    if not hostcc:
+        logging.error('Could not find a host C compiler (gcc or cc)')
+        sys.exit(1)
+    subs['HOSTCC'] = hostcc
+
+
+def handleNativeConfig(pargs, cc=None):
+    logging.info('Configuring for native archive')
+
+    subs = {
+        'EMIT_LLVM': '',
+        'TOOLDIR': ''
+    }
+    handleCommonOptions(pargs, subs)
+
+    def searchPath(cc, lookFor):
+        if not cc:
+            ccNew = shutil.which(lookFor)
+            if ccNew:
+                logging.info('Found...{}'.format(ccNew))
+            return ccNew
+        return cc
+
+    if not cc:
+        cc = searchPath(cc, 'clang')
+        cc = searchPath(cc, 'cc')
+
+    if cc is None:
+        logging.error('Could not find a C compiler')
+        sys.exit(1)
+
+    logging.info('Using CC...{}'.format(cc))
+    subs['CC'] = cc
+
+    tools = {
+        'LINKER': 'ld',
+        'ARCHIVER': 'ar',
+        'NM': 'nm',
+        'OBJDUMP': 'objdump'
+    }
+    for (name, executable) in tools.items():
+        if not shutil.which(executable):
+            logging.error('Could not find {} in PATH'.format(executable))
+            sys.exit(1)
+        subs[name] = executable
+
+    return subs
+
+
+def handleLLVMConfig(pargs, cc=None):
+    subs = {'EMIT_LLVM': '-emit-llvm'}
+    handleCommonOptions(pargs, subs)
+
+    logging.info('Configuring for LLVM bitcode archive')
+
+    llvmConfigTool = pargs.with_llvm_config
+    if not llvmConfigTool:
+        llvmConfigTool = shutil.which('llvm-config')
+    else:
+        if os.sep not in llvmConfigTool:
+            llvmConfigTool = shutil.which(llvmConfigTool)
+        else:
+            llvmConfigTool = os.path.abspath(llvmConfigTool)
+            if not os.path.exists(llvmConfigTool):
+                logging.error('"{}" does not exist.'.format(llvmConfigTool))
+                sys.exit(1)
+
+    logging.info('Using llvm-config at...{}'.format(llvmConfigTool))
+
+    if llvmConfigTool is None:
+        logging.error('llvm-config cannot be found')
+        sys.exit(1)
+
+    (retCode, output) = runTool([llvmConfigTool, '--bindir'])
+    if retCode != 0:
+        logging.error('Failed to execute llvm-config:\n{}'.format(output))
+        sys.exit(1)
+
+    llvmToolDir = output.replace('\n', '').lstrip().rstrip()
+    if not os.path.exists(llvmToolDir):
+        logging.error('The tool directory ({}) reported by llvm-config does not exist.'.format(llvmToolDir))
+        sys.exit(1)
+
+    logging.info('Using llvm tool dir...{}'.format(llvmToolDir))
+    subs['TOOLDIR'] = llvmToolDir + os.sep
+
+    llvmDeps = {
+        'NM': ['llvm-nm'],
+        'ARCHIVER': ['llvm-ar'],
+        'LINKER': ['llvm-link', 'llvm-ld'],
+        'OBJDUMP': ['llvm-objdump']
+    }
+
+    for (name, toolNames) in llvmDeps.items():
+        found = False
+        for t in toolNames:
+            absToolPath = os.path.join(llvmToolDir, t)
+            if os.path.exists(absToolPath):
+                logging.info('Found "{}".'.format(absToolPath))
+                found = True
+                subs[name] = t
+                break
+
+        if not found:
+            logging.error('Could not find needed tool. Tried {}'.format(llvmDeps))
+            sys.exit(1)
+
+    if not cc:
+        cc = findBitCodeCompiler(llvmToolDir)
+        if not cc:
+            logging.error('Failed to find a working LLVM bitcode compiler')
+            sys.exit(1)
+        logging.info('Using LLVM Bitcode Compiler...{}'.format(cc))
+    else:
+        logging.info('Using LLVM Bitcode Compiler specified by CC ...{}'.format(cc))
+        if not testBitCodeCompiler(cc, llvmToolDir):
+            logging.error('LLVM Bitcode compiler does not work')
+            sys.exit(1)
+
+    subs['CC'] = cc
+
+    # KLEE-uClibc b5c6cea40 checked ncurses for menuconfig.  uClibc-ng's
+    # generated defconfig path does not need it, so only require ncurses when
+    # the user opts out of generated .config and may need menuconfig.
+    if pargs.disable_prebuilt_config and not checkForNCurses('gcc'):
+        sys.exit(1)
+
+    return subs
+
+
+def doTemplate(subs, src, dest):
+    if os.path.exists(dest):
+        logging.info('Removing template destination "{}"'.format(dest))
+        os.remove(dest)
+
+    if not os.path.exists(src):
+        logging.error('Template source "{}" does not exist'.format(src))
+        sys.exit(1)
+
+    with open(src, 'r') as f:
+        srcString = f.read()
+
+    for (oldString, replacement) in subs.items():
+        srcString = srcString.replace('@' + oldString + '@', replacement)
+
+    logging.info('Writing templated file to "{}"'.format(dest))
+    with open(dest, 'w') as f:
+        f.write(srcString)
+
+
+def findBitCodeCompiler(llvmToolDir):
+    logging.info('Searching for LLVM Bitcode compiler...')
+
+    ccPath = os.path.join(llvmToolDir, 'clang')
+    if os.path.exists(ccPath):
+        logging.info('Found clang in LLVM build dir...{}'.format(ccPath))
+        if not testBitCodeCompiler(ccPath, llvmToolDir):
+            ccPath = None
+    else:
+        ccPath = None
+
+    if not ccPath:
+        clang = shutil.which('clang')
+        if clang:
+            logging.info('Found clang in PATH...{}'.format(clang))
+            if testBitCodeCompiler(clang, llvmToolDir):
+                ccPath = clang
+
+    return ccPath
+
+
+def testBitCodeCompiler(cc, llvmToolDir):
+    import tempfile
+    logging.info('Testing LLVM Bitcode compiler...{}'.format(cc))
+
+    bitCodeFileName = None
+    cProgramFileName = None
+    llvmAsFileName = None
+
+    def cleanUp():
+        for f in [bitCodeFileName, cProgramFileName, llvmAsFileName]:
+            if f and os.path.exists(f):
+                os.remove(f)
+
+    try:
+        with tempfile.NamedTemporaryFile(suffix='.bc', delete=False) as f:
+            bitCodeFileName = f.name
+
+        with tempfile.NamedTemporaryFile(mode='w', suffix='.c', delete=False) as f:
+            f.write('int main() { return 0; }')
+            cProgramFileName = f.name
+
+        (retCode, ccOutput) = runTool([cc, '-c', '-g', '-emit-llvm',
+                                      cProgramFileName, '-o', bitCodeFileName])
+
+        if retCode != 0:
+            logging.info('Compiler failed with output:\n{}'.format(ccOutput))
+            cleanUp()
+            return False
+
+        llvmDis = os.path.join(llvmToolDir, 'llvm-dis')
+        if not os.path.exists(llvmDis):
+            logging.error('Cannot find "{}"'.format(llvmDis))
+            cleanUp()
+            return False
+
+        with tempfile.NamedTemporaryFile(suffix='.ll', delete=False) as f:
+            llvmAsFileName = f.name
+
+        (retCode, llvmDisOutput) = runTool([llvmDis, '-o=' + llvmAsFileName, bitCodeFileName])
+
+        if retCode != 0:
+            logging.info('Bitcode to assembly conversion failed:\n{}'.format(llvmDisOutput))
+            cleanUp()
+            return False
+
+    except Exception:
+        cleanUp()
+        raise
+
+    cleanUp()
+    logging.info('Compiler {} works'.format(cc))
+    return True
+
+
+def checkForNCurses(cc):
+    import tempfile
+
+    src = """
+#include <ncurses.h>
+
+int main()
+{
+    initscr();
+    return 0;
+}
+"""
+    logging.info('Checking for ncurses...')
+    outputName = 'a.out'
+    try:
+        with tempfile.NamedTemporaryFile(mode='w+', suffix='.c', delete=False) as f:
+            f.write(src)
+            f.flush()
+            (returnCode, output) = runTool([cc, f.name, '-lncurses', '-o', outputName])
+
+        if returnCode == 0:
+            os.remove(outputName)
+            return True
+
+        logging.error('Failed to find ncurses. Compiler said:\n{}'.format(output))
+        logging.error('Install the ncurses library and development headers.')
+        return False
+    finally:
+        if os.path.exists(outputName):
+            os.remove(outputName)
+
+
+if __name__ == '__main__':
+    main(sys.argv[1:])

@@ -7,6 +7,10 @@
 
 #include "_stdio.h"
 
+/* KLEE-uClibc 7231f48dd: __libc_open/__libc_fcntl are renamed to KLEE models. */
+extern int __libc_open(const char *, int, ...) __nonnull ((1));
+extern int __libc_fcntl(int fd, int cmd, ...);
+
 
 /*
  * Cases:
@@ -119,7 +123,7 @@ FILE attribute_hidden *_stdio_fopen(intptr_t fname_or_mode,
 		if ((i & ((int)fname_or_mode + 1)) != i) /* Basic agreement? */
 			goto DO_EINVAL;
 		if ((open_mode & ~(__mode_t)fname_or_mode) & O_APPEND) {
-			if (fcntl(filedes, F_SETFL, O_APPEND))	/* Need O_APPEND. */
+			if (__libc_fcntl(filedes, F_SETFL, O_APPEND))	/* Need O_APPEND. */
 				goto DO_EINVAL;
 		}
 		/* For later... to reflect largefile setting in stream flags. */
@@ -127,7 +131,12 @@ FILE attribute_hidden *_stdio_fopen(intptr_t fname_or_mode,
 										& O_LARGEFILE) );
 	} else {
 		__STDIO_WHEN_LFS( if (filedes < -1) open_mode |= O_LARGEFILE );
-		if ((stream->__filedes = open(((const char *) fname_or_mode),
+		if ((stream->__filedes =
+#ifdef __KLEE__
+						 __libc_open(((const char *) fname_or_mode),
+#else
+						 open(((const char *) fname_or_mode),
+#endif
 									  open_mode, 0666)) < 0) {
 			goto FREE_STREAM;
 		}

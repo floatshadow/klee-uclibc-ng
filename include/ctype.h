@@ -105,8 +105,14 @@ __BEGIN_DECLS
    If there get to be more than 16 distinct characteristics,
    __ctype_mask_t will need to be adjusted. */
 
-/* libstdc++ from gcc toolchain needs this macro. */
-# define _ISbit(bit)	(1 << (bit))
+/* KLEE-uClibc dec362466: use endian-aware _ISbit to match glibc behavior.
+   On little-endian, ctype table nibbles are swapped. */
+# include <endian.h>
+# if __BYTE_ORDER == __BIG_ENDIAN
+#  define _ISbit(bit)	(1 << (bit))
+# else
+#  define _ISbit(bit)	((bit) < 8 ? ((1 << (bit)) << 8) : ((1 << (bit)) >> 8))
+# endif
 
 enum
 {

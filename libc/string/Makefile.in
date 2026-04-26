@@ -16,6 +16,9 @@ STRING_SUBARCH_DIR := $(top_srcdir)libc/string/$(TARGET_ARCH)/$(TARGET_SUBARCH)
 STRING_SUBARCH_OUT := $(top_builddir)libc/string/$(TARGET_ARCH)/$(TARGET_SUBARCH)
 
 STRING_SUBARCH_SSRC := $(wildcard $(STRING_SUBARCH_OUT)/*.S)
+ifeq ($(KLEE_PORT),y)
+STRING_SUBARCH_SSRC :=
+endif
 STRING_SUBARCH_SOBJ := $(patsubst $(STRING_SUBARCH_DIR)/%.S,$(STRING_SUBARCH_OUT)/%.o,$(STRING_SUBARCH_SSRC))
 
 STRING_SUBARCH_CSRC := $(wildcard $(STRING_SUBARCH_OUT)/*.c)
@@ -32,6 +35,10 @@ STRING_ARCH_SRC := $(wildcard $(STRING_ARCH_DIR)/*.c)
 STRING_ARCH_OBJ := $(patsubst $(STRING_ARCH_DIR)/%.c,$(STRING_ARCH_OUT)/%.o,$(STRING_ARCH_SRC))
 
 STRING_ARCH_SSRC := $(wildcard $(STRING_ARCH_DIR)/*.S)
+ifeq ($(KLEE_PORT),y)
+# KLEE-uClibc e7b3e0f0e: KLEE bitcode archives cannot contain native asm objects.
+STRING_ARCH_SSRC :=
+endif
 
 # Exclude the subarch implementation from the arch ones
 ifneq ($(strip $(STRING_SUBARCH_OBJS)),)

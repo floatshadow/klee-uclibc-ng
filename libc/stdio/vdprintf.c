@@ -42,7 +42,10 @@ int vdprintf(int filedes, const char * __restrict format, va_list arg)
 	f.__user_locking = 1;		/* Set user locking. */
 	STDIO_INIT_MUTEX(f.__lock);
 #endif
+#ifdef __STDIO_HAS_OPENLIST
+	/* KLEE-uClibc ca1d5d7b1: only initialize __nextopen when the field exists. */
 	f.__nextopen = NULL;
+#endif
 
 #ifdef __USE_OLD_VFPRINTF__
 	rv = vfprintf(&f, format, arg);
